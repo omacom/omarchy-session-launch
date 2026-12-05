@@ -2,6 +2,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <math.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -9,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/random.h>
 #include <sys/signalfd.h>
@@ -16,7 +19,7 @@
 #include <sys/wait.h>
 #include <systemd/sd-bus.h>
 #include <systemd/sd-daemon.h>
-#include <limits.h>
+#include <systemd/sd-login.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -113,12 +116,40 @@ static void env_set(env_list *e, const char *k, const char *v) {
   e->len++;
 }
 
+static void env_remove(env_list *e, const char *k) {
+  for (size_t i = 0; i < e->len; i++) {
+    if (strcmp(e->items[i].k, k) == 0) {
+      free(e->items[i].k);
+      free(e->items[i].v);
+      e->items[i] = e->items[--e->len];
+      return;
+    }
+  }
+}
+
 static void env_add_kv(env_list *e, const char *kv) {
   const char *eq = strchr(kv, '=');
   if (!eq || eq == kv) return;
   char *k = strndup(kv, (size_t)(eq - kv));
   if (valid_varname(k) && strcmp(k, "_") != 0) env_set(e, k, eq + 1);
   free(k);
+}
+
+static void varset_init(env_list *set, const char *const *defaults, const char *override_raw) {
+  for (size_t i = 0; defaults[i]; i++) env_set(set, defaults[i], "1");
+  if (!override_raw || !override_raw[0]) return;
+  char *copy = strdup(override_raw);
+  if (!copy) return;
+  char *save = NULL;
+  for (char *tok = strtok_r(copy, " \t\r\n", &save); tok; tok = strtok_r(NULL, " \t\r\n", &save)) {
+    if (tok[0] == '-') {
+      if (valid_varname(tok + 1)) env_remove(set, tok + 1);
+    } else {
+      const char *name = (tok[0] == '+') ? tok + 1 : tok;
+      if (valid_varname(name)) env_set(set, name, "1");
+    }
+  }
+  free(copy);
 }
 
 static const char *runtime_dir(void) {
@@ -143,10 +174,22 @@ static int write_nul_env(const char *path, const env_list *e) {
   FILE *f = fopen(path, "wb");
   if (!f) return -errno;
   for (size_t i = 0; i < e->len; i++) {
-    if (i > 0) fputc('\0', f);
-    fprintf(f, "%s=%s", e->items[i].k, e->items[i].v);
+    if (i > 0 && fputc('\0', f) == EOF) {
+      int err = errno ? errno : EIO;
+      fclose(f);
+      return -err;
+    }
+    if (fprintf(f, "%s=%s", e->items[i].k, e->items[i].v) < 0) {
+      int err = errno ? errno : EIO;
+      fclose(f);
+      return -err;
+    }
   }
-  fclose(f);
+  if (ferror(f)) {
+    fclose(f);
+    return -EIO;
+  }
+  if (fclose(f) != 0) return -errno;
   return 0;
 }
 
@@ -160,6 +203,10 @@ static bool read_nul_env(const char *path, env_list *e, bool unlink_after) {
     return false;
   }
   char *buf = malloc((size_t)st.st_size + 1);
+  if (!buf) {
+    close(fd);
+    return false;
+  }
   ssize_t n = read(fd, buf, (size_t)st.st_size);
   close(fd);
   if (unlink_after) unlink(path);
@@ -177,31 +224,117 @@ static bool read_nul_env(const char *path, env_list *e, bool unlink_after) {
   return e->len > 0;
 }
 
-static void append_cleanup_list(const char *path, char **names, size_t n, bool skip_always) {
-  env_list seen = {0};
-  FILE *f = fopen(path, "r");
-  if (f) {
-    char line[256];
-    while (fgets(line, sizeof(line), f)) {
-      line[strcspn(line, "\r\n")] = '\0';
-      if (valid_varname(line)) env_set(&seen, line, "1");
-    }
-    fclose(f);
-  }
-  for (size_t i = 0; i < n; i++) {
-    if (!valid_varname(names[i])) continue;
-    if (in_set(names[i], NEVER_CLEANUP)) continue;
-    if (skip_always && in_set(names[i], ALWAYS_CLEANUP)) continue;
-    env_set(&seen, names[i], "1");
-  }
-  f = fopen(path, "w");
-  if (!f) {
-    env_free(&seen);
+static void append_cleanup_list(const char *path, char **names, size_t n,
+                                bool skip_always,
+                                const env_list *always_cleanup_set,
+                                const env_list *never_cleanup_set) {
+  int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+  if (fd < 0) return;
+  if (flock(fd, LOCK_EX) < 0) {
+    close(fd);
     return;
   }
-  for (size_t i = 0; i < seen.len; i++) fprintf(f, "%s\n", seen.items[i].k);
-  fclose(f);
-  env_free(&seen);
+
+  env_list existing = {0};
+  int dupfd = dup(fd);
+  if (dupfd >= 0) {
+    FILE *rf = fdopen(dupfd, "r");
+    if (rf) {
+      char line[256];
+      while (fgets(line, sizeof(line), rf)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (valid_varname(line)) env_set(&existing, line, "1");
+      }
+      fclose(rf);
+    } else {
+      close(dupfd);
+    }
+  }
+
+  /* Append only new names so concurrent uwsm finalize entries are never dropped. */
+  if (lseek(fd, 0, SEEK_END) >= 0) {
+    for (size_t i = 0; i < n; i++) {
+      if (!valid_varname(names[i])) continue;
+      if (never_cleanup_set ? (env_get(never_cleanup_set, names[i]) != NULL)
+                            : in_set(names[i], NEVER_CLEANUP)) continue;
+      if (skip_always && (always_cleanup_set ? (env_get(always_cleanup_set, names[i]) != NULL)
+                                             : in_set(names[i], ALWAYS_CLEANUP))) continue;
+      if (env_get(&existing, names[i])) continue;
+      env_set(&existing, names[i], "1");
+      size_t klen = strlen(names[i]);
+      if (write(fd, names[i], klen) != (ssize_t)klen || write(fd, "\n", 1) != 1) break;
+    }
+  }
+
+  env_free(&existing);
+  flock(fd, LOCK_UN);
+  close(fd);
+}
+
+static int get_unit_state(sd_bus *bus, const char *unit, char *out, size_t n) {
+  sd_bus_error err = SD_BUS_ERROR_NULL;
+  sd_bus_message *reply = NULL;
+  const char *upath = NULL;
+  int r = sd_bus_call_method(bus, SD_DEST, SD_PATH, SD_MGR, "GetUnit", &err, &reply, "s", unit);
+  if (r < 0) {
+    sd_bus_error_free(&err);
+    snprintf(out, n, "inactive");
+    return 0;
+  }
+  sd_bus_message_read(reply, "o", &upath);
+  char *path_copy = upath ? strdup(upath) : NULL;
+  sd_bus_message_unref(reply);
+  if (!path_copy) { snprintf(out, n, "inactive"); return 0; }
+  char *state = NULL;
+  r = sd_bus_get_property_string(bus, SD_DEST, path_copy, "org.freedesktop.systemd1.Unit",
+                                 "ActiveState", &err, &state);
+  free(path_copy);
+  sd_bus_error_free(&err);
+  if (r < 0 || !state) { snprintf(out, n, "inactive"); return 0; }
+  snprintf(out, n, "%s", state);
+  free(state);
+  return 0;
+}
+
+static int get_unit_timeout_s(sd_bus *bus, const char *unit, int fallback_s) {
+  int def_s = fallback_s;
+  const char *env_t = getenv("UWSM_WAIT_VARNAMES_TIMEOUT");
+  if (env_t && env_t[0]) {
+    char *end = NULL;
+    long v = strtol(env_t, &end, 10);
+    if (end && *end == '\0' && v >= 1 && v <= 3600) def_s = (int)v;
+  }
+
+  if (!bus || !unit) return def_s;
+  sd_bus_error err = SD_BUS_ERROR_NULL;
+  sd_bus_message *reply = NULL;
+  const char *upath = NULL;
+  int r = sd_bus_call_method(bus, SD_DEST, SD_PATH, SD_MGR, "GetUnit", &err, &reply, "s", unit);
+  if (r < 0) {
+    sd_bus_error_free(&err);
+    return def_s;
+  }
+  sd_bus_message_read(reply, "o", &upath);
+  char *path_copy = upath ? strdup(upath) : NULL;
+  sd_bus_message_unref(reply);
+  if (!path_copy) return def_s;
+
+  uint64_t usec = 0;
+  r = sd_bus_get_property_trivial(bus, SD_DEST, path_copy, "org.freedesktop.systemd1.Service",
+                                  "TimeoutStartUSec", &err, 't', &usec);
+  free(path_copy);
+  sd_bus_error_free(&err);
+  if (r < 0 || usec == 0 || usec == UINT64_MAX) return def_s;
+  uint64_t sec = usec / 1000000ULL;
+  if (sec < 1) sec = 1;
+  if (sec > 3600) sec = 3600;
+  return (int)sec;
+}
+
+static bool is_dbus_broker(sd_bus *bus) {
+  char st[32] = "";
+  get_unit_state(bus, "dbus-broker.service", st, sizeof(st));
+  return strcmp(st, "active") == 0;
 }
 
 static int get_systemd_env(sd_bus *bus, env_list *out) {
@@ -281,14 +414,30 @@ static int unset_systemd_env(sd_bus *bus, char **names, size_t n) {
   if (r >= 0) r = sd_bus_message_close_container(m);
   if (r >= 0) r = sd_bus_call(bus, m, 0, &err, NULL);
   sd_bus_message_unref(m);
+  if (r < 0) {
+    fprintf(stderr, "omarchy-session-launch: UnsetEnvironment failed: %s\n",
+            err.message ? err.message : strerror(-r));
+    sd_bus_error_free(&err);
+    return r;
+  }
   sd_bus_error_free(&err);
+
+  /* Classic dbus-daemon keeps an activation environment separate from systemd's;
+   * mirror removals as empty values, matching UWSM. */
+  if (!is_dbus_broker(bus)) {
+    env_list empty = {0};
+    for (size_t i = 0; i < n; i++) env_set(&empty, names[i], "");
+    r = push_env(bus, &empty, true);
+    env_free(&empty);
+  }
   return r;
 }
 
 static bool has_all_vars(const env_list *e, char **vars, size_t n) {
   for (size_t i = 0; i < n; i++) {
     const char *v = env_get(e, vars[i]);
-    if (!v || !v[0]) return false;
+    if (!v) return false;
+    if (strcmp(vars[i], "WAYLAND_DISPLAY") == 0 && !v[0]) return false;
   }
   return true;
 }
@@ -297,6 +446,19 @@ static int on_bus_signal(sd_bus_message *m, void *userdata, sd_bus_error *err) {
   (void)m; (void)err;
   *(int *)userdata = 1;
   return 0;
+}
+
+static void sleep_settle_time(void) {
+  const char *raw = getenv("UWSM_WAIT_VARNAMES_SETTLETIME");
+  if (!raw || !raw[0]) return;
+  char *end = NULL;
+  double sec = strtod(raw, &end);
+  if (!end || *end != '\0' || !isfinite(sec) || sec <= 0.0) return;
+  if (sec > 30.0) sec = 30.0;
+  struct timespec ts;
+  ts.tv_sec = (time_t)sec;
+  ts.tv_nsec = (long)((sec - (double)ts.tv_sec) * 1e9);
+  nanosleep(&ts, NULL);
 }
 
 static int wait_for_vars(sd_bus *bus, char **vars, size_t n, int timeout_s, env_list *final_env) {
@@ -309,31 +471,64 @@ static int wait_for_vars(sd_bus *bus, char **vars, size_t n, int timeout_s, env_
 
   struct timespec start, now;
   clock_gettime(CLOCK_MONOTONIC, &start);
+  int backoff_ms = 5;
 
   for (;;) {
     env_list cur = {0};
     if (get_systemd_env(bus, &cur) == 0 && has_all_vars(&cur, vars, n)) {
-      if (final_env) *final_env = cur;
-      else env_free(&cur);
       sd_bus_slot_unref(slot);
+      sleep_settle_time();
+      if (final_env) {
+        env_list settled = {0};
+        if (get_systemd_env(bus, &settled) == 0) {
+          env_free(&cur);
+          *final_env = settled;
+        } else {
+          env_free(&settled);
+          *final_env = cur;
+        }
+      } else {
+        env_free(&cur);
+      }
       return 0;
     }
     env_free(&cur);
 
     clock_gettime(CLOCK_MONOTONIC, &now);
-    int elapsed_ms = (int)((now.tv_sec - start.tv_sec) * 1000 +
-                           (now.tv_nsec - start.tv_nsec) / 1000000);
-    if (elapsed_ms >= timeout_s * 1000) {
+    int64_t elapsed_ms = (int64_t)(now.tv_sec - start.tv_sec) * 1000 +
+                         (now.tv_nsec - start.tv_nsec) / 1000000;
+    int64_t limit_ms = (int64_t)timeout_s * 1000;
+    if (elapsed_ms >= limit_ms) {
       sd_bus_slot_unref(slot);
       return -ETIMEDOUT;
     }
-    /* Wait for PropertiesChanged signal, with 5ms fallback cap in case systemd skips signal */
-    int wait_ms = 5;
-    if (timeout_s * 1000 - elapsed_ms < wait_ms) wait_ms = timeout_s * 1000 - elapsed_ms;
+    /* Bounded backoff (5 -> 10 -> 20 -> 40 -> 50ms) because systemd's
+     * Manager.Environment property has EmitsChangedSignal=false. */
+    int wait_ms = backoff_ms;
+    if (limit_ms - elapsed_ms < wait_ms) wait_ms = (int)(limit_ms - elapsed_ms);
+    if (backoff_ms < 50) {
+      backoff_ms *= 2;
+      if (backoff_ms > 50) backoff_ms = 50;
+    }
     changed = 0;
-    while (sd_bus_process(bus, NULL) > 0) {}
-    if (!changed) sd_bus_wait(bus, (uint64_t)wait_ms * 1000ULL);
-    while (sd_bus_process(bus, NULL) > 0) {}
+    int br;
+    while ((br = sd_bus_process(bus, NULL)) > 0) {}
+    if (br < 0) {
+      sd_bus_slot_unref(slot);
+      return br;
+    }
+    if (!changed) {
+      br = sd_bus_wait(bus, (uint64_t)wait_ms * 1000ULL);
+      if (br < 0 && br != -EINTR) {
+        sd_bus_slot_unref(slot);
+        return br;
+      }
+    }
+    while ((br = sd_bus_process(bus, NULL)) > 0) {}
+    if (br < 0) {
+      sd_bus_slot_unref(slot);
+      return br;
+    }
   }
 }
 
@@ -344,7 +539,8 @@ static void collect_wait_vars(char ***out, size_t *out_n, int extra_argc, char *
   const char *w = getenv("UWSM_WAIT_VARNAMES");
   if (w && w[0]) {
     char *copy = strdup(w);
-    for (char *tok = strtok(copy, " \t"); tok; tok = strtok(NULL, " \t")) {
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, " \t", &save); tok; tok = strtok_r(NULL, " \t", &save)) {
       if (valid_varname(tok)) {
         if (n == cap) { cap *= 2; v = realloc(v, cap * sizeof(char *)); }
         v[n++] = strdup(tok);
@@ -362,23 +558,113 @@ static void collect_wait_vars(char ***out, size_t *out_n, int extra_argc, char *
   *out_n = n;
 }
 
+static int write_session_conf(const env_list *env) {
+  char path[256];
+  uwsm_path(path, sizeof(path), "env_session.conf");
+  FILE *sf = fopen(path, "w");
+  if (!sf) return -errno;
+  for (size_t i = 0; SESSION_SPECIFIC[i]; i++) {
+    const char *v = env ? env_get(env, SESSION_SPECIFIC[i]) : getenv(SESSION_SPECIFIC[i]);
+    if (v && v[0]) {
+      if (fprintf(sf, "%s=%s\n", SESSION_SPECIFIC[i], v) < 0) {
+        int err = errno ? errno : EIO;
+        fclose(sf);
+        return -err;
+      }
+    }
+  }
+  if (ferror(sf)) {
+    fclose(sf);
+    return -EIO;
+  }
+  if (fclose(sf) != 0) return -errno;
+  return 0;
+}
+
+static void recover_login_session(env_list *env_merged) {
+  if (env_get(env_merged, "XDG_SESSION_ID") && env_get(env_merged, "XDG_SEAT")) return;
+
+  char **sessions = NULL;
+  int n = sd_uid_get_sessions(getuid(), 1, &sessions);
+  if (n <= 0) {
+    if (sessions) free(sessions);
+    sessions = NULL;
+    n = sd_uid_get_sessions(getuid(), 0, &sessions);
+  }
+  if (n <= 0 || !sessions) return;
+
+  const char *chosen = NULL;
+  char *chosen_seat = NULL;
+  unsigned chosen_vt = 0;
+  bool chosen_has_vt = false;
+
+  for (int i = 0; i < n; i++) {
+    char *seat = NULL;
+    if (sd_session_get_seat(sessions[i], &seat) < 0 || !seat) continue;
+    unsigned vt = 0;
+    bool has_vt = (sd_session_get_vt(sessions[i], &vt) >= 0 && vt > 0);
+    char *state = NULL;
+    bool is_active = (sd_session_get_state(sessions[i], &state) >= 0 && state &&
+                      strcmp(state, "active") == 0);
+    free(state);
+
+    if (!chosen || (is_active && has_vt)) {
+      free(chosen_seat);
+      chosen = sessions[i];
+      chosen_seat = seat;
+      chosen_vt = vt;
+      chosen_has_vt = has_vt;
+      if (is_active && has_vt) break;
+    } else {
+      free(seat);
+    }
+  }
+
+  if (chosen) {
+    if (!env_get(env_merged, "XDG_SESSION_ID")) env_set(env_merged, "XDG_SESSION_ID", chosen);
+    if (!env_get(env_merged, "XDG_SEAT") && chosen_seat) env_set(env_merged, "XDG_SEAT", chosen_seat);
+    if (!env_get(env_merged, "XDG_VTNR") && chosen_has_vt) {
+      char vtbuf[16];
+      snprintf(vtbuf, sizeof(vtbuf), "%u", chosen_vt);
+      env_set(env_merged, "XDG_VTNR", vtbuf);
+    }
+    write_session_conf(env_merged);
+  }
+
+  free(chosen_seat);
+  for (int i = 0; i < n; i++) free(sessions[i]);
+  free(sessions);
+}
+
 static int cmd_prepare_env(void) {
   sd_bus *bus = NULL;
   if (sd_bus_open_user(&bus) < 0) return 1;
   ensure_uwsm_dir();
 
   env_list env_pre = {0}, env_login = {0}, env_merged = {0}, env_post = {0}, set_env = {0};
-  if (get_systemd_env(bus, &env_pre) < 0) return 1;
+  if (get_systemd_env(bus, &env_pre) < 0) {
+    sd_bus_unref(bus);
+    return 1;
+  }
 
   char path[256];
   uwsm_path(path, sizeof(path), "env_pre");
-  write_nul_env(path, &env_pre);
+  int wr = write_nul_env(path, &env_pre);
+  if (wr < 0) {
+    fprintf(stderr, "omarchy-session-launch: failed to save %s: %s\n", path, strerror(-wr));
+    env_free(&env_pre);
+    sd_bus_unref(bus);
+    return 1;
+  }
 
   uwsm_path(path, sizeof(path), "env_login");
   bool have_login = read_nul_env(path, &env_login, true);
 
   for (size_t i = 0; i < env_pre.len; i++) env_set(&env_merged, env_pre.items[i].k, env_pre.items[i].v);
   for (size_t i = 0; i < env_login.len; i++) env_set(&env_merged, env_login.items[i].k, env_login.items[i].v);
+  if (!have_login || !env_get(&env_merged, "XDG_SESSION_ID") || !env_get(&env_merged, "XDG_SEAT")) {
+    recover_login_session(&env_merged);
+  }
 
   uint8_t rnd[8];
   if (getrandom(rnd, sizeof(rnd), 0) != sizeof(rnd)) return 1;
@@ -403,7 +689,10 @@ static int cmd_prepare_env(void) {
       "__RANDOM_MARK__=%s\n"
       "IN_UWSM_ENV_PRELOADER=true\n",
       have_login ? "false" : "true", mark);
-  fclose(vf);
+  if (ferror(vf) || fclose(vf) != 0) {
+    unlink(vars_file);
+    return 1;
+  }
 
   int pfd[2];
   if (pipe(pfd) < 0) return 1;
@@ -414,8 +703,9 @@ static int cmd_prepare_env(void) {
     dup2(pfd[1], STDOUT_FILENO);
     close(pfd[1]);
     char **envp = calloc(env_merged.len + 1, sizeof(char *));
-    for (size_t i = 0; i < env_merged.len; i++)
-      asprintf(&envp[i], "%s=%s", env_merged.items[i].k, env_merged.items[i].v);
+    for (size_t i = 0; i < env_merged.len; i++) {
+      if (asprintf(&envp[i], "%s=%s", env_merged.items[i].k, env_merged.items[i].v) < 0) _exit(127);
+    }
     char *argv[] = {
       "/bin/sh", "/usr/lib/uwsm/prepare-env.sh", vars_file,
       "/usr/share/uwsm/plugins/start_hyprland.sh", NULL
@@ -456,11 +746,21 @@ static int cmd_prepare_env(void) {
   }
   free(buf);
 
+  env_list always_export = {0}, never_export = {0}, always_cleanup = {0}, never_cleanup = {0};
+  const char *ov_ae = env_get(&env_post, "UWSM_ALWAYS_EXPORT_VARNAMES");
+  const char *ov_ne = env_get(&env_post, "UWSM_NEVER_EXPORT_VARNAMES");
+  const char *ov_ac = env_get(&env_post, "UWSM_ALWAYS_CLEANUP_VARNAMES");
+  const char *ov_nc = env_get(&env_post, "UWSM_NEVER_CLEANUP_VARNAMES");
+  varset_init(&always_export, ALWAYS_EXPORT, ov_ae ? ov_ae : getenv("UWSM_ALWAYS_EXPORT_VARNAMES"));
+  varset_init(&never_export, NEVER_EXPORT, ov_ne ? ov_ne : getenv("UWSM_NEVER_EXPORT_VARNAMES"));
+  varset_init(&always_cleanup, ALWAYS_CLEANUP, ov_ac ? ov_ac : getenv("UWSM_ALWAYS_CLEANUP_VARNAMES"));
+  varset_init(&never_cleanup, NEVER_CLEANUP, ov_nc ? ov_nc : getenv("UWSM_NEVER_CLEANUP_VARNAMES"));
+
   for (size_t i = 0; i < env_post.len; i++) {
     const char *k = env_post.items[i].k, *v = env_post.items[i].v;
-    if (in_set(k, NEVER_EXPORT) || in_set(k, ALWAYS_UNSET)) continue;
+    if (env_get(&never_export, k) || in_set(k, ALWAYS_UNSET)) continue;
     const char *prev = env_get(&env_pre, k);
-    if (!prev || strcmp(prev, v) != 0 || in_set(k, ALWAYS_EXPORT))
+    if (!prev || strcmp(prev, v) != 0 || env_get(&always_export, k))
       env_set(&set_env, k, v);
   }
 
@@ -474,13 +774,19 @@ static int cmd_prepare_env(void) {
   char **cleanup_vars = calloc(set_env.len + 1, sizeof(char *));
   for (size_t i = 0; i < set_env.len; i++) cleanup_vars[i] = set_env.items[i].k;
   uwsm_path(path, sizeof(path), "env_cleanup.list");
-  append_cleanup_list(path, cleanup_vars, set_env.len, false);
+  append_cleanup_list(path, cleanup_vars, set_env.len, false, &always_cleanup, &never_cleanup);
 
   int rc = push_env(bus, &set_env, false) < 0 ? 1 : 0;
-  if (rc == 0 && n_unset > 0) unset_systemd_env(bus, unset_vars, n_unset);
+  if (rc == 0 && n_unset > 0) {
+    if (unset_systemd_env(bus, unset_vars, n_unset) < 0) rc = 1;
+  }
 
   free(unset_vars);
   free(cleanup_vars);
+  env_free(&always_export);
+  env_free(&never_export);
+  env_free(&always_cleanup);
+  env_free(&never_cleanup);
   env_free(&env_pre);
   env_free(&env_login);
   env_free(&env_merged);
@@ -515,8 +821,15 @@ static int cmd_exec(int argc, char **argv) {
     char **wvars = NULL;
     size_t nw = 0;
     collect_wait_vars(&wvars, &nw, 0, NULL);
+    int timeout_s = get_unit_timeout_s(wbus, "wayland-wm@hyprland.desktop.service", 30);
     env_list env_now = {0};
-    if (wait_for_vars(wbus, wvars, nw, 30, &env_now) == 0) {
+    if (wait_for_vars(wbus, wvars, nw, timeout_s, &env_now) == 0) {
+      env_list always_cleanup = {0}, never_cleanup = {0};
+      const char *ov_ac = env_get(&env_now, "UWSM_ALWAYS_CLEANUP_VARNAMES");
+      const char *ov_nc = env_get(&env_now, "UWSM_NEVER_CLEANUP_VARNAMES");
+      varset_init(&always_cleanup, ALWAYS_CLEANUP, ov_ac ? ov_ac : getenv("UWSM_ALWAYS_CLEANUP_VARNAMES"));
+      varset_init(&never_cleanup, NEVER_CLEANUP, ov_nc ? ov_nc : getenv("UWSM_NEVER_CLEANUP_VARNAMES"));
+
       env_list delta = {0};
       for (size_t i = 0; i < env_now.len; i++) {
         const char *k = env_now.items[i].k, *v = env_now.items[i].v;
@@ -524,19 +837,23 @@ static int cmd_exec(int argc, char **argv) {
         if (!prev || strcmp(prev, v) != 0) env_set(&delta, k, v);
       }
       if (delta.len > 0) {
-        push_env(wbus, &delta, true);
+        if (!is_dbus_broker(wbus)) push_env(wbus, &delta, true);
         char **dnames = calloc(delta.len, sizeof(char *));
         for (size_t i = 0; i < delta.len; i++) dnames[i] = delta.items[i].k;
         char cpath[256];
         uwsm_path(cpath, sizeof(cpath), "env_cleanup.list");
-        append_cleanup_list(cpath, dnames, delta.len, true);
+        append_cleanup_list(cpath, dnames, delta.len, true, &always_cleanup, &never_cleanup);
         free(dnames);
       }
+      env_free(&always_cleanup);
+      env_free(&never_cleanup);
       env_free(&delta);
       env_free(&env_now);
       sd_notify(0, "READY=1\nNOTIFYACCESS=exec");
       sd_notify_barrier(0, 5 * 1000000ULL);
     }
+    for (size_t i = 0; i < nw; i++) free(wvars[i]);
+    free(wvars);
     sd_bus_unref(wbus);
     _exit(0);
   } else if (child > 0) {
@@ -555,42 +872,19 @@ static int cmd_waitenv(int argc, char **argv) {
   char **wvars = NULL;
   size_t nw = 0;
   collect_wait_vars(&wvars, &nw, argc, argv);
-  int r = wait_for_vars(bus, wvars, nw, 30, NULL);
+  int timeout_s = get_unit_timeout_s(bus, "wayland-session-waitenv.service", 30);
+  int r = wait_for_vars(bus, wvars, nw, timeout_s, NULL);
   for (size_t i = 0; i < nw; i++) free(wvars[i]);
   free(wvars);
   sd_bus_unref(bus);
   return r == 0 ? 0 : 1;
 }
 
-static int get_unit_state(sd_bus *bus, const char *unit, char *out, size_t n) {
-  sd_bus_error err = SD_BUS_ERROR_NULL;
-  sd_bus_message *reply = NULL;
-  const char *upath = NULL;
-  int r = sd_bus_call_method(bus, SD_DEST, SD_PATH, SD_MGR, "GetUnit", &err, &reply, "s", unit);
-  if (r < 0) {
-    sd_bus_error_free(&err);
-    snprintf(out, n, "inactive");
-    return 0;
-  }
-  sd_bus_message_read(reply, "o", &upath);
-  char *path_copy = upath ? strdup(upath) : NULL;
-  sd_bus_message_unref(reply);
-  if (!path_copy) { snprintf(out, n, "inactive"); return 0; }
-  char *state = NULL;
-  r = sd_bus_get_property_string(bus, SD_DEST, path_copy, "org.freedesktop.systemd1.Unit",
-                                 "ActiveState", &err, &state);
-  free(path_copy);
-  sd_bus_error_free(&err);
-  if (r < 0 || !state) { snprintf(out, n, "inactive"); return 0; }
-  snprintf(out, n, "%s", state);
-  free(state);
-  return 0;
-}
-
 typedef struct {
   int *changed;
-  char start_job[256];
-  bool start_job_failed;
+  char watch_job[256];
+  bool job_done;
+  bool job_failed;
 } job_watch;
 
 static int on_job_removed(sd_bus_message *m, void *userdata, sd_bus_error *err) {
@@ -600,48 +894,97 @@ static int on_job_removed(sd_bus_message *m, void *userdata, sd_bus_error *err) 
   uint32_t id = 0;
   const char *job = NULL, *unit = NULL, *result = NULL;
   if (sd_bus_message_read(m, "uoss", &id, &job, &unit, &result) >= 0 &&
-      jw->start_job[0] && job && strcmp(job, jw->start_job) == 0) {
-    jw->start_job[0] = '\0';
-    if (!result || strcmp(result, "done") != 0) jw->start_job_failed = true;
+      jw->watch_job[0] && job && strcmp(job, jw->watch_job) == 0) {
+    jw->watch_job[0] = '\0';
+    if (result && strcmp(result, "done") == 0) jw->job_done = true;
+    else jw->job_failed = true;
   }
   return 0;
 }
 
-static int cmd_start(const char *desktop_id) {
-  printf("Selected compositor ID: %s\n", desktop_id);
-  fflush(stdout);
+static int wait_for_job(sd_bus *bus, job_watch *jw, int timeout_s) {
+  struct timespec start, now;
+  clock_gettime(CLOCK_MONOTONIC, &start);
+  for (;;) {
+    int br;
+    while ((br = sd_bus_process(bus, NULL)) > 0) {}
+    if (br < 0) return br;
+    if (jw->job_done) return 0;
+    if (jw->job_failed) return -EIO;
 
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t elapsed_ms = (int64_t)(now.tv_sec - start.tv_sec) * 1000 +
+                         (now.tv_nsec - start.tv_nsec) / 1000000;
+    int64_t rem_ms = (int64_t)timeout_s * 1000 - elapsed_ms;
+    if (rem_ms <= 0) return -ETIMEDOUT;
+    br = sd_bus_wait(bus, (uint64_t)rem_ms * 1000ULL);
+    if (br < 0 && br != -EINTR) return br;
+  }
+}
+
+static int cmd_start(const char *desktop_id) {
   sd_bus *bus = NULL;
   if (sd_bus_open_user(&bus) < 0) return 1;
   ensure_uwsm_dir();
+
+  char lock_path[256];
+  uwsm_path(lock_path, sizeof(lock_path), "session-launch.lock");
+  int lock_fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+  if (lock_fd < 0 || flock(lock_fd, LOCK_EX | LOCK_NB) < 0) {
+    fprintf(stderr, "omarchy-session-launch: another graphical session launch is already active\n");
+    if (lock_fd >= 0) close(lock_fd);
+    sd_bus_unref(bus);
+    return 1;
+  }
+
+  char bind_unit[128], target_unit[160];
+  snprintf(bind_unit, sizeof(bind_unit), "wayland-session-bindpid@%d.service", (int)getpid());
+  snprintf(target_unit, sizeof(target_unit), "wayland-session-envelope@%s.target", desktop_id);
+
+  char gs_state[32] = "", tgt_state[32] = "";
+  get_unit_state(bus, "graphical-session.target", gs_state, sizeof(gs_state));
+  get_unit_state(bus, target_unit, tgt_state, sizeof(tgt_state));
+  if (strcmp(gs_state, "active") == 0 || strcmp(gs_state, "activating") == 0 ||
+      strcmp(tgt_state, "active") == 0 || strcmp(tgt_state, "activating") == 0) {
+    fprintf(stderr, "omarchy-session-launch: graphical session is already %s\n",
+            (strcmp(gs_state, "active") == 0 || strcmp(gs_state, "activating") == 0) ? gs_state : tgt_state);
+    close(lock_fd);
+    sd_bus_unref(bus);
+    return 1;
+  }
+
+  printf("Selected compositor ID: %s\n", desktop_id);
+  fflush(stdout);
 
   env_list cur = {0};
   for (char **e = environ; *e; e++) env_add_kv(&cur, *e);
   char path[256];
   uwsm_path(path, sizeof(path), "env_login");
-  write_nul_env(path, &cur);
-
-  uwsm_path(path, sizeof(path), "env_session.conf");
-  FILE *sf = fopen(path, "w");
-  if (sf) {
-    for (size_t i = 0; SESSION_SPECIFIC[i]; i++) {
-      const char *v = getenv(SESSION_SPECIFIC[i]);
-      if (v && v[0]) fprintf(sf, "%s=%s\n", SESSION_SPECIFIC[i], v);
-    }
-    fclose(sf);
-  }
+  int wr = write_nul_env(path, &cur);
   env_free(&cur);
+  if (wr < 0) {
+    fprintf(stderr, "omarchy-session-launch: failed to write %s: %s\n", path, strerror(-wr));
+    close(lock_fd);
+    sd_bus_unref(bus);
+    return 1;
+  }
+  wr = write_session_conf(NULL);
+  if (wr < 0) {
+    fprintf(stderr, "omarchy-session-launch: failed to write env_session.conf: %s\n", strerror(-wr));
+    close(lock_fd);
+    sd_bus_unref(bus);
+    return 1;
+  }
 
   sd_bus_error err = SD_BUS_ERROR_NULL;
-  char bind_unit[128], target_unit[160];
-  snprintf(bind_unit, sizeof(bind_unit), "wayland-session-bindpid@%d.service", (int)getpid());
-  snprintf(target_unit, sizeof(target_unit), "wayland-session-envelope@%s.target", desktop_id);
-
-  sd_bus_call_method(bus, SD_DEST, SD_PATH, SD_MGR, "Subscribe", &err, NULL, "");
+  int r = sd_bus_call_method(bus, SD_DEST, SD_PATH, SD_MGR, "Subscribe", &err, NULL, "");
   sd_bus_error_free(&err);
-
-  sd_bus_call_method(bus, SD_DEST, SD_PATH, SD_MGR, "StartUnit", &err, NULL, "ss", bind_unit, "replace");
-  sd_bus_error_free(&err);
+  if (r < 0) {
+    fprintf(stderr, "omarchy-session-launch: Subscribe failed: %s\n", strerror(-r));
+    close(lock_fd);
+    sd_bus_unref(bus);
+    return 1;
+  }
 
   int changed = 0;
   job_watch jw = { .changed = &changed };
@@ -656,9 +999,47 @@ static int cmd_start(const char *desktop_id) {
       "type='signal',sender='org.freedesktop.systemd1',interface='org.freedesktop.systemd1.Manager',"
       "member='UnitRemoved'", on_bus_signal, &changed);
 
+  sd_bus_message *bind_reply = NULL;
+  r = sd_bus_call_method(bus, SD_DEST, SD_PATH, SD_MGR, "StartUnit", &err, &bind_reply, "ss",
+                         bind_unit, "replace");
+  if (r < 0) {
+    fprintf(stderr, "omarchy-session-launch: StartUnit %s failed: %s\n",
+            bind_unit, err.message ? err.message : strerror(-r));
+    sd_bus_error_free(&err);
+    sd_bus_slot_unref(slot_props);
+    sd_bus_slot_unref(slot_job);
+    sd_bus_slot_unref(slot_removed);
+    close(lock_fd);
+    sd_bus_unref(bus);
+    return 1;
+  }
+  const char *bind_job = NULL;
+  if (bind_reply && sd_bus_message_read(bind_reply, "o", &bind_job) >= 0 && bind_job) {
+    snprintf(jw.watch_job, sizeof(jw.watch_job), "%s", bind_job);
+  }
+  sd_bus_message_unref(bind_reply);
+
+  if (jw.watch_job[0]) {
+    r = wait_for_job(bus, &jw, 10);
+    if (r < 0) {
+      fprintf(stderr, "omarchy-session-launch: %s failed to start (%s)\n",
+              bind_unit, strerror(-r));
+      sd_bus_slot_unref(slot_props);
+      sd_bus_slot_unref(slot_job);
+      sd_bus_slot_unref(slot_removed);
+      close(lock_fd);
+      sd_bus_unref(bus);
+      return 1;
+    }
+  }
+
+  jw.watch_job[0] = '\0';
+  jw.job_done = false;
+  jw.job_failed = false;
+
   sd_bus_message *reply = NULL;
-  int r = sd_bus_call_method(bus, SD_DEST, SD_PATH, SD_MGR, "StartUnit", &err, &reply, "ss",
-                             target_unit, "replace");
+  r = sd_bus_call_method(bus, SD_DEST, SD_PATH, SD_MGR, "StartUnit", &err, &reply, "ss",
+                         target_unit, "replace");
   if (r < 0) {
     fprintf(stderr, "omarchy-session-launch: StartUnit %s failed: %s\n",
             target_unit, err.message ? err.message : strerror(-r));
@@ -666,12 +1047,13 @@ static int cmd_start(const char *desktop_id) {
     sd_bus_slot_unref(slot_props);
     sd_bus_slot_unref(slot_job);
     sd_bus_slot_unref(slot_removed);
+    close(lock_fd);
     sd_bus_unref(bus);
     return 1;
   }
   const char *job_path = NULL;
   if (reply && sd_bus_message_read(reply, "o", &job_path) >= 0 && job_path) {
-    snprintf(jw.start_job, sizeof(jw.start_job), "%s", job_path);
+    snprintf(jw.watch_job, sizeof(jw.watch_job), "%s", job_path);
   }
   sd_bus_message_unref(reply);
 
@@ -686,8 +1068,14 @@ static int cmd_start(const char *desktop_id) {
   bool stopping = false, seen_running = false, need_check = true;
   int rc = 0;
   for (;;) {
-    while (sd_bus_process(bus, NULL) > 0) {}
-    if (jw.start_job_failed) {
+    int br;
+    while ((br = sd_bus_process(bus, NULL)) > 0) {}
+    if (br < 0) {
+      fprintf(stderr, "omarchy-session-launch: user bus disconnected: %s\n", strerror(-br));
+      rc = 1;
+      break;
+    }
+    if (jw.job_failed) {
       rc = 1;
       break;
     }
@@ -700,10 +1088,17 @@ static int cmd_start(const char *desktop_id) {
       char state[32] = "";
       get_unit_state(bus, target_unit, state, sizeof(state));
       if (strcmp(state, "active") == 0 || strcmp(state, "activating") == 0) seen_running = true;
-      else if (seen_running || stopping) {
+      else if (seen_running || stopping || jw.job_done) {
         if (strcmp(state, "failed") == 0) rc = 1;
         break;
       }
+    }
+
+    int bfd = sd_bus_get_fd(bus);
+    if (bfd < 0) {
+      fprintf(stderr, "omarchy-session-launch: user bus fd unavailable: %s\n", strerror(-bfd));
+      rc = 1;
+      break;
     }
 
     int timeout_ms = -1;
@@ -720,11 +1115,16 @@ static int cmd_start(const char *desktop_id) {
     }
 
     struct pollfd pfds[2] = {
-      { .fd = sd_bus_get_fd(bus), .events = (short)sd_bus_get_events(bus) },
+      { .fd = bfd, .events = (short)sd_bus_get_events(bus) },
       { .fd = sfd, .events = POLLIN }
     };
     int pr = poll(pfds, 2, timeout_ms);
     if (pr < 0 && errno == EINTR) continue;
+    if (pr > 0 && (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+      fprintf(stderr, "omarchy-session-launch: user bus closed\n");
+      rc = 1;
+      break;
+    }
     if (pr > 0 && (pfds[1].revents & POLLIN)) {
       struct signalfd_siginfo si;
       (void)read(sfd, &si, sizeof(si));
@@ -742,6 +1142,7 @@ static int cmd_start(const char *desktop_id) {
   sd_bus_slot_unref(slot_props);
   sd_bus_slot_unref(slot_job);
   sd_bus_slot_unref(slot_removed);
+  close(lock_fd);
   sd_bus_unref(bus);
   return rc;
 }
